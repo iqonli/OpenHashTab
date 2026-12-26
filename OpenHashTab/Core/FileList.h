@@ -165,6 +165,10 @@ public:
 
   unsigned GetProgress(unsigned resolution) const;
 
+  uint64_t GetBytesTotal() const { return _bytes_total; }
+
+  uint64_t GetBytesHashed() const { return _bytes_hashed; }
+
   // Empty until finished.
   const std::vector<File>& GetFiles() const { return _files; }
 

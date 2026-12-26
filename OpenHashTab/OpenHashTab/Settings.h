@@ -106,7 +106,8 @@ struct ColorSetting {
 struct Settings {
   Settings();
 
-  RegistrySetting<bool> algorithms[HashAlgorithm::k_count]{};
+  // 0 = Hidden, 1 = Auto-compute, 2 = Lazy (click to compute). Compatible with legacy 0/1.
+  RegistrySetting<uint8_t> algorithms[HashAlgorithm::k_count]{};
 
   RegistrySetting<bool> display_uppercase{"DisplayUppercase", true};
   RegistrySetting<bool> display_monospace{"DisplayMonospace", true};

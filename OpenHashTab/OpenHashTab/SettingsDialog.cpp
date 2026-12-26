@@ -17,6 +17,7 @@
 
 #include "SettingsDialog.h"
 
+#include "LazyStreamHelper.h"
 #include "Localization.h"
 #include "Resource.h"
 #include "Settings.h"
@@ -134,6 +135,18 @@ void SettingsDialog::UpdateCheckboxAvailability() {
   Button_Enable(_hwnd_CHECK_AUTOENABLE_EXCLUSIVE, autoenable);
 }
 
+void SettingsDialog::CycleAlgorithmState(HWND list, int index) {
+  LVITEMW item{};
+  item.mask = LVIF_PARAM;
+  item.iItem = index;
+  if (!ListView_GetItem(list, &item) || !item.lParam)
+    return;
+  const auto algorithm = reinterpret_cast<const HashAlgorithm*>(item.lParam);
+  const auto next = lazy::NextAlgoState(lazy::GetItemTriState(list, index));
+  lazy::SetItemTriState(list, index, next);
+  _settings->algorithms[algorithm->id].Set(static_cast<uint8_t>(next));
+}
+
 void SettingsDialog::UpdateColorItems() {
   for (const auto& controls : k_color_controls) {
     const auto& color = _settings->Color(controls.type);
@@ -168,7 +181,7 @@ INT_PTR SettingsDialog::DialogProc(UINT msg, WPARAM wparam, LPARAM lparam) {
     utl::SetFontForChildren(_hwnd, _font.get());
 
     const auto list = _hwnd_LIST_ALGORITHM;
-    ListView_SetExtendedListViewStyleEx(list, LVS_EX_CHECKBOXES, LVS_EX_CHECKBOXES);
+    _tristate_images = lazy::AttachTriStateImageList(list);
     auto width = 0;
     for (const auto& algorithm : HashAlgorithm::All()) {
       auto name = Utf8ToWide(algorithm.name);
@@ -181,7 +194,7 @@ INT_PTR SettingsDialog::DialogProc(UINT msg, WPARAM wparam, LPARAM lparam) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wextra-semi-stmt"
       ListView_SetItemText(list, index, 0, name.data());
-      ListView_SetCheckState(list, index, _settings->algorithms[algorithm.id]);
+      lazy::SetItemTriState(list, index, lazy::NormalizeAlgoState(_settings->algorithms[algorithm.id]));
 #pragma clang diagnostic pop
     }
 
@@ -250,22 +263,34 @@ INT_PTR SettingsDialog::DialogProc(UINT msg, WPARAM wparam, LPARAM lparam) {
     break;
   }
 
+  case WM_DESTROY:
+    if (_tristate_images) {
+      ImageList_Destroy(_tristate_images);
+      _tristate_images = nullptr;
+    }
+    break;
+
   case WM_NOTIFY:
-    // Ignore LVN_ITEMCHANGED notifications fired while populating the list in WM_INITDIALOG.
-    if (header->idFrom == IDC_LIST_ALGORITHM && header->code == LVN_ITEMCHANGED && _done_setup) {
-      const auto change = reinterpret_cast<LPNMLISTVIEW>(lparam);
-      if (!(change->uChanged & LVIF_STATE) || !((change->uOldState ^ change->uNewState) & LVIS_STATEIMAGEMASK))
-        return TRUE;
-      const auto index = change->iItem;
-      const auto list = header->hwndFrom;
-      const auto checked = static_cast<bool>(ListView_GetCheckState(list, index));
-      LVITEMW item{};
-      item.mask = LVIF_PARAM;
-      item.iItem = index;
-      ListView_GetItem(list, &item);
-      const auto algorithm = reinterpret_cast<const HashAlgorithm*>(item.lParam);
-      _settings->algorithms[algorithm->id].Set(checked);
-      return TRUE;
+    if (header->idFrom == IDC_LIST_ALGORITHM && _done_setup) {
+      if (header->code == NM_CLICK) {
+        const auto click = reinterpret_cast<LPNMITEMACTIVATE>(lparam);
+        LVHITTESTINFO hit{};
+        hit.pt = click->ptAction;
+        ListView_HitTest(header->hwndFrom, &hit);
+        if (hit.iItem >= 0 && (hit.flags & (LVHT_ONITEMSTATEICON | LVHT_ONITEMICON | LVHT_ONITEMLABEL))) {
+          CycleAlgorithmState(header->hwndFrom, hit.iItem);
+          return TRUE;
+        }
+      } else if (header->code == LVN_KEYDOWN) {
+        const auto key = reinterpret_cast<const NMLVKEYDOWN*>(lparam);
+        if (key->wVKey == VK_SPACE) {
+          const auto focused = ListView_GetNextItem(header->hwndFrom, -1, LVNI_FOCUSED);
+          if (focused >= 0) {
+            CycleAlgorithmState(header->hwndFrom, focused);
+            return TRUE;
+          }
+        }
+      }
     } else if (header->idFrom == IDC_LINK_PROJECT && (header->code == NM_CLICK || header->code == NM_RETURN)) {
       const auto link = (PNMLINK)header;
       utl::OpenLink(_hwnd, link->item.szUrl);

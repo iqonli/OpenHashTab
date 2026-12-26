@@ -16,6 +16,7 @@
 
 add_library(OpenHashTab SHARED
         Https.cpp
+        LazyStreamHelper.cpp
         Localization.cpp
         MainDialog.cpp
         OpenHashTab.cpp

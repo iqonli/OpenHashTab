@@ -80,7 +80,7 @@ Settings::Settings() {
   for (const auto id : {HashAlgorithm::Md5, HashAlgorithm::Sha1, HashAlgorithm::Sha256, HashAlgorithm::Sha512})
     defaults[id] = true;
   for (const auto& algorithm : HashAlgorithm::All())
-    algorithms[algorithm.id].Init(algorithm.name, defaults[algorithm.id]);
+    algorithms[algorithm.id].Init(algorithm.name, defaults[algorithm.id] ? uint8_t{1} : uint8_t{0});
 
   // clang-format off
   Color(HashColorType::Unknown) = {

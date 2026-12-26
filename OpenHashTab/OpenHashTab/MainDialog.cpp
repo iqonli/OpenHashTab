@@ -116,7 +116,8 @@ std::array<std::wstring, HashAlgorithm::k_count> MainDialog::AlgorithmNames() {
 
 HashAlgorithm::Selection MainDialog::InitialAlgorithms(HWND hwnd, const Settings& settings) {
   HashAlgorithm::Selection enabled{};
-  std::ranges::copy(settings.algorithms, enabled.begin());
+  for (size_t i = 0; i < HashAlgorithm::k_count; ++i)
+    enabled[i] = lazy::NormalizeAlgoState(settings.algorithms[i]) == lazy::AlgoState::Auto;
   if (!settings.autoenable)
     return enabled;
 
@@ -142,7 +143,10 @@ MainDialog::MainDialog(HWND hwnd, const std::vector<nt::Path>& paths)
         },
         InitialAlgorithms(hwnd, _settings),
         engine::Session{hwnd, wnd::WM_APP_HASH_EVENTS, wnd::k_user_magic_wparam}
-      ) {}
+      ) {
+  for (size_t i = 0; i < HashAlgorithm::k_count; ++i)
+    _lazy_algorithms[i] = lazy::NormalizeAlgoState(_settings.algorithms[i]) == lazy::AlgoState::Lazy;
+}
 
 // Applies result colors and optional monospace font to the hash column.
 INT_PTR MainDialog::CustomDrawListView(LPARAM lparam) const {
@@ -191,6 +195,16 @@ const FileList::File& MainDialog::RowFile(const Row& row) const {
   return _files.GetFiles()[row.file];
 }
 
+std::span<const uint8_t> MainDialog::RowDigest(const Row& row) const {
+  const auto& file = RowFile(row);
+  if (const auto d = file.digests[row.algorithm]; !d.empty())
+    return d;
+  const auto it = _lazy_digests.find(lazy::MakeDigestKey(row.file, row.algorithm));
+  if (it != _lazy_digests.end())
+    return it->second;
+  return {};
+}
+
 std::wstring_view MainDialog::RowLabel(const Row& row) const {
   switch (row.kind) {
   case Row::Kind::Hash:
@@ -214,7 +228,13 @@ std::wstring MainDialog::RowText(const Row& row, Column column) const {
   case Column::Hash:
     switch (row.kind) {
     case Row::Kind::Hash:
-      return HashBytesToString<wchar_t>(RowFile(row).digests[row.algorithm], _settings.display_uppercase);
+      if (row.compute_state == lazy::RowComputeState::Uncomputed)
+        return std::wstring{lazy::LazyStreamState::UncomputedText()};
+      if (row.compute_state == lazy::RowComputeState::Computing)
+        return _lazy->FormatComputingCell();
+      if (row.compute_state == lazy::RowComputeState::Error)
+        return std::wstring{GetString(IDS_ERROR)};
+      return HashBytesToString<wchar_t>(RowDigest(row), _settings.display_uppercase);
     case Row::Kind::Error:
       return utl::ErrorToString(RowFile(row).error);
     case Row::Kind::VirusTotal:
@@ -267,6 +287,19 @@ void MainDialog::AddFileRows() {
           .algorithm = algorithm.id,
           .color = HashColorTypeForFile(file, algorithm.id),
           .state = 0,
+          .compute_state = lazy::RowComputeState::Done,
+        });
+
+    // Pre-populate fixed placeholder rows for tri-state (2) lazy algorithms.
+    for (const auto& algorithm : HashAlgorithm::All())
+      if (_lazy_algorithms[algorithm.id] && file.digests[algorithm.id].empty())
+        _rows.push_back({
+          .file = index,
+          .kind = Row::Kind::Hash,
+          .algorithm = algorithm.id,
+          .color = HashColorType::Unknown,
+          .state = 0,
+          .compute_state = lazy::RowComputeState::Uncomputed,
         });
   }
   ListView_SetItemCountEx(_hwnd_LIST_HASH, _rows.size(), LVSICF_NOSCROLL);
@@ -283,6 +316,11 @@ void MainDialog::SortRows(Column column, bool descending) {
     _rows[static_cast<size_t>(focused)].state |= LVIS_FOCUSED;
 
   const auto order = [&](const Row& a, const Row& b) -> std::strong_ordering {
+    // Keep Uncomputed and Computing rows anchored below completed rows.
+    const bool a_ready = lazy::IsSortable(a.compute_state);
+    const bool b_ready = lazy::IsSortable(b.compute_state);
+    if (a_ready != b_ready)
+      return a_ready ? std::strong_ordering::less : std::strong_ordering::greater;
     switch (column) {
     case Column::Filename:
       return RowFile(a).name <=> RowFile(b).name;
@@ -293,8 +331,14 @@ void MainDialog::SortRows(Column column, bool descending) {
     }
     return std::strong_ordering::equal;
   };
-  // Stable sort preserves prior column ordering.
-  std::ranges::stable_sort(_rows, [&](const Row& a, const Row& b) { return descending ? order(b, a) < 0 : order(a, b) < 0; });
+  // Stable sort preserves prior column ordering; keep non-sortable rows at the bottom regardless of direction.
+  std::ranges::stable_sort(_rows, [&](const Row& a, const Row& b) {
+    const bool a_ready = lazy::IsSortable(a.compute_state);
+    const bool b_ready = lazy::IsSortable(b.compute_state);
+    if (a_ready != b_ready)
+      return a_ready;
+    return descending ? order(b, a) < 0 : order(a, b) < 0;
+  });
 
   SetItemState(list, -1, 0, k_carried);
   for (size_t i = 0; i < _rows.size(); ++i)
@@ -322,6 +366,12 @@ void MainDialog::ListDoubleClick(int item, int subitem) {
     return;
 
   const auto& row = _rows[static_cast<size_t>(item)];
+  if (row.kind == Row::Kind::Hash && row.compute_state == lazy::RowComputeState::Uncomputed) {
+    StartLazyHash(item);
+    return;
+  }
+  if (row.kind == Row::Kind::Hash && row.compute_state == lazy::RowComputeState::Computing)
+    return;
   if (row.kind == Row::Kind::VirusTotal) {
     if (const auto& link = _virustotal_cells.at(row.file).link) {
       utl::OpenLink(_hwnd, link->c_str());
@@ -330,7 +380,7 @@ void MainDialog::ListDoubleClick(int item, int subitem) {
   }
 
   // Copy just the hash if that column was clicked; otherwise copy a full sumfile line.
-  if (row.kind == Row::Kind::Hash && subitem != std::to_underlying(Column::Hash))
+  if (row.kind == Row::Kind::Hash && subitem != std::to_underlying(Column::Hash) && !RowFile(row).digests[row.algorithm].empty())
     CopyToClipboard(Utf8ToWide(ExportLine(GetExportOptions(_settings, {}), RowFile(row), row.algorithm)));
   else
     CopyToClipboard(RowText(row, Column::Hash));
@@ -378,8 +428,11 @@ void MainDialog::ListPopupMenu(POINT point) {
 
   if (selection == IDM_COPY_ALL) {
     std::wstring clipboard;
-    for (const auto& row : _rows)
+    for (const auto& row : _rows) {
+      if (!lazy::IsExportable(row.compute_state))
+        continue;
       clipboard.append(line(row)).append(L"\r\n");
+    }
     CopyToClipboard(clipboard);
     return;
   }
@@ -399,9 +452,12 @@ void MainDialog::ListCopySelection() {
 
   std::wstring hashes;
   for (auto i = ListView_GetNextItem(list, -1, LVNI_SELECTED); i != -1; i = ListView_GetNextItem(list, i, LVNI_SELECTED)) {
+    const auto& row = _rows[static_cast<size_t>(i)];
+    if (!lazy::IsExportable(row.compute_state))
+      continue;
     if (!hashes.empty())
       hashes += L"\r\n";
-    hashes += RowText(_rows[static_cast<size_t>(i)], Column::Hash);
+    hashes += RowText(row, Column::Hash);
   }
 
   // Don't clear the clipboard if nothing is selected.
@@ -557,6 +613,10 @@ INT_PTR MainDialog::DialogProc(UINT msg, WPARAM wparam, LPARAM lparam) {
     return FALSE;
 
   case WM_TIMER:
+    if (wparam == lazy::LazyStreamState::k_timer_id) {
+      OnLazyTimer();
+      return TRUE;
+    }
     if (wparam != k_status_update_timer_id)
       return FALSE;
     OnStatusUpdateTimer();
@@ -674,6 +734,9 @@ void MainDialog::OnInitDialog() {
   }
 
   SendMessageW(_hwnd_PROGRESS, PBM_SETRANGE32, 0, k_progress_resolution);
+  // Keep the table visible immediately instead of covering it with the progress bar.
+  ShowWindow(_hwnd_PROGRESS, SW_HIDE);
+  _lazy->StartTimer(_hwnd);
 
   SetWindowSubclass(_hwnd_EDIT_HASH, &HashEditSubclassProc, 0, reinterpret_cast<DWORD_PTR>(this));
 
@@ -687,10 +750,13 @@ void MainDialog::OnHashEvents() {
   if (_files.IsFinished())
     return;
 
-  if (_files.Process())
+  if (_files.Process()) {
     AllFilesFinished();
-  else
-    SendMessageW(_hwnd_PROGRESS, PBM_SETPOS, _files.GetProgress(k_progress_resolution), 0);
+  } else {
+    _lazy->SetBytesTotal(_files.GetBytesTotal());
+    _lazy->SetBytesRead(_files.GetBytesHashed());
+    _lazy->StartTimer(_hwnd);
+  }
 }
 
 void MainDialog::AllFilesFinished() {
@@ -739,6 +805,131 @@ void MainDialog::AllFilesFinished() {
   }
 }
 
+void MainDialog::StartLazyHash(int item) {
+  if (item < 0 || static_cast<size_t>(item) >= _rows.size())
+    return;
+  auto& row = _rows[static_cast<size_t>(item)];
+  if (row.kind != Row::Kind::Hash || row.compute_state != lazy::RowComputeState::Uncomputed)
+    return;
+
+  const auto& file = RowFile(row);
+  if (file.error != ERROR_SUCCESS || file.path.IsEmpty())
+    return;
+
+  row.compute_state = lazy::RowComputeState::Computing;
+  _lazy->SetCancelled(false);
+  if (_lazy->BeginTask() == 0) {
+    _lazy->SetBytesRead(0);
+    _lazy->SetBytesTotal(file.size);
+  } else {
+    _lazy->SetBytesTotal(_lazy->BytesTotal() + file.size);
+  }
+  ListView_RedrawItems(_hwnd_LIST_HASH, item, item);
+  _lazy->StartTimer(_hwnd);
+
+  const uint32_t file_index = row.file;
+  const HashAlgorithm::Id algo = row.algorithm;
+  nt::Path target_path = file.path;
+  auto lazy_state = _lazy;
+
+  const auto task = [lazy_state, file_index, algo, path = std::move(target_path)]() mutable {
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) {
+      lazy_state->PushResult({file_index, algo, {}, STATUS_INSUFFICIENT_RESOURCES});
+      lazy_state->EndTask();
+      return;
+    }
+
+    engine::Session session{event};
+    HashAlgorithm::Selection selection{};
+    selection[algo] = true;
+    session.Submit(path, {.algorithms = selection, .content_limit = 0});
+
+    std::vector<engine::Event> events;
+    bool done = false;
+    while (!done) {
+      if (lazy_state->IsCancelled()) {
+        session.Cancel();
+        break;
+      }
+      WaitForSingleObject(event, 100);
+      session.Drain(events);
+      for (auto& ev : events) {
+        if (const auto hashed = std::get_if<engine::BytesHashed>(&ev)) {
+          lazy_state->AddBytesRead(hashed->bytes);
+        } else if (const auto finished = std::get_if<engine::FileFinished>(&ev)) {
+          const auto span = finished->digests[algo];
+          lazy_state->PushResult({file_index, algo, {span.begin(), span.end()}, finished->status});
+          done = true;
+        } else if (const auto failed = std::get_if<engine::PathFailed>(&ev)) {
+          lazy_state->PushResult({file_index, algo, {}, failed->status});
+          done = true;
+        } else if (std::holds_alternative<engine::SessionIdle>(ev)) {
+          done = true;
+        }
+      }
+      events.clear();
+    }
+    session.Close();
+    CloseHandle(event);
+    lazy_state->EndTask();
+  };
+
+  struct Work {
+    decltype(task) fn;
+  };
+  const PTP_SIMPLE_CALLBACK callback = [](PTP_CALLBACK_INSTANCE, void* ctx) {
+    const std::unique_ptr<Work> w{static_cast<Work*>(ctx)};
+    w->fn();
+  };
+  auto* work = new Work{std::move(task)};
+  if (!TrySubmitThreadpoolCallback(callback, work, utl::GetCallbackEnvironment()))
+    callback(nullptr, work);
+}
+
+void MainDialog::OnLazyTimer() {
+  std::vector<lazy::LazyResult> batch;
+  if (_lazy->PopBatch(batch) > 0) {
+    for (auto& res : batch) {
+      const auto it = std::ranges::find_if(_rows, [&](const Row& r) {
+        return r.kind == Row::Kind::Hash && r.file == res.file && r.algorithm == res.algorithm;
+      });
+      if (it == _rows.end())
+        continue;
+      const auto idx = static_cast<int>(it - _rows.begin());
+      if (NT_SUCCESS(res.status) && !res.digest.empty()) {
+        _lazy_digests.insert_or_assign(lazy::MakeDigestKey(res.file, res.algorithm), std::move(res.digest));
+        it->compute_state = lazy::RowComputeState::Done;
+        it->color = HashColorTypeForFile(RowFile(*it), it->algorithm);
+      } else {
+        it->compute_state = lazy::RowComputeState::Error;
+        it->color = HashColorType::Error;
+      }
+      // Update only this row in-place; row indices remain fixed.
+      ListView_RedrawItems(_hwnd_LIST_HASH, idx, idx);
+    }
+  }
+
+  const bool initial_active = !_files.IsFinished();
+  const bool lazy_active = _lazy->ActiveTasks() > 0;
+
+  if ((initial_active || lazy_active) && !_temporary_status) {
+    SetWindowTextW(_hwnd_STATIC_STATUS, _lazy->FormatProgressStatus(GetString(IDS_PROCESSING)).c_str());
+  }
+
+  if (lazy_active) {
+    for (size_t i = 0; i < _rows.size(); ++i) {
+      if (_rows[i].compute_state == lazy::RowComputeState::Computing)
+        ListView_RedrawItems(_hwnd_LIST_HASH, static_cast<int>(i), static_cast<int>(i));
+    }
+  }
+
+  if (!initial_active && !lazy_active && !_lazy->HasPendingResults()) {
+    _lazy->StopTimer(_hwnd);
+    UpdateDefaultStatus();
+  }
+}
+
 void MainDialog::OnStatusUpdateTimer() {
   KillTimer(_hwnd, k_status_update_timer_id);
   UpdateDefaultStatus(true);
@@ -765,6 +956,21 @@ INT_PTR MainDialog::OnHashListNotify(LPARAM lparam) {
     const auto find = reinterpret_cast<const NMLVFINDITEMW*>(lparam);
     SetWindowLongPtrW(_hwnd, DWLP_MSGRESULT, FindRow(find->lvfi, find->iStart));
     return TRUE;
+  }
+
+  case NM_CLICK: {
+    const auto activation = reinterpret_cast<LPNMITEMACTIVATE>(lparam);
+    LVHITTESTINFO hit{};
+    hit.pt = activation->ptAction;
+    ListView_SubItemHitTest(_hwnd_LIST_HASH, &hit);
+    if (hit.iItem >= 0 && static_cast<size_t>(hit.iItem) < _rows.size()) {
+      const auto& row = _rows[static_cast<size_t>(hit.iItem)];
+      if (row.kind == Row::Kind::Hash && row.compute_state == lazy::RowComputeState::Uncomputed) {
+        StartLazyHash(hit.iItem);
+        break;
+      }
+    }
+    break;
   }
 
   case NM_DBLCLK: {
@@ -847,6 +1053,9 @@ void MainDialog::OnExportFinished() {
 }
 
 void MainDialog::OnCancelClicked() {
+  _lazy->SetCancelled(true);
+  _lazy->StopTimer(_hwnd);
+  _lazy->Reset();
   _files.Cancel();
 }
 
@@ -962,6 +1171,9 @@ void MainDialog::OnClose() {
 }
 
 void MainDialog::OnDestroy() {
+  _lazy->SetCancelled(true);
+  _lazy->StopTimer(_hwnd);
+  _lazy->Reset();
   // Only save widths and size if they changed, so untouched windows don't overwrite settings.
   for (const auto [index, column] : std::views::enumerate(k_columns)) {
     auto& saved = _settings.*column.width;

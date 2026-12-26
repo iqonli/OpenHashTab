@@ -14,6 +14,7 @@
 //    You should have received a copy of the GNU General Public License
 //    along with OpenHashTab.  If not, see <https://www.gnu.org/licenses/>.
 #pragma once
+#include "LazyStreamHelper.h"
 #include "Resource.h"
 #include "Settings.h"
 #include "Utilities.h"
@@ -27,6 +28,7 @@
 #include <array>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -60,6 +62,7 @@ class MainDialog {
     std::optional<HashColorType> color;
     // Temporarily holds LVIS_SELECTED / LVIS_FOCUSED during sorting.
     uint8_t state{};
+    lazy::RowComputeState compute_state{lazy::RowComputeState::Done};
   };
 
   struct VirusTotalCells {
@@ -120,6 +123,10 @@ class MainDialog {
   // Keyed by file index.
   std::unordered_map<uint32_t, VirusTotalCells> _virustotal_cells;
   const std::array<std::wstring, HashAlgorithm::k_count> _algorithm_names{AlgorithmNames()};
+  // On-demand lazy hashing state (tri-state == 2). Shared so workers never dangle after window close.
+  std::shared_ptr<lazy::LazyStreamState> _lazy{std::make_shared<lazy::LazyStreamState>()};
+  HashAlgorithm::Selection _lazy_algorithms{};
+  std::unordered_map<uint64_t, std::vector<uint8_t>> _lazy_digests;
 
   Column _last_sort_column = Column::Filename;
   bool _last_sort_ascending = true;
@@ -160,8 +167,11 @@ class MainDialog {
   void UpdateDefaultStatus(bool force_reset = false);
 
   const FileList::File& RowFile(const Row& row) const;
+  std::span<const uint8_t> RowDigest(const Row& row) const;
   std::wstring_view RowLabel(const Row& row) const;
   std::wstring RowText(const Row& row, Column column) const;
+  void StartLazyHash(int item);
+  void OnLazyTimer();
   // Handles LVN_ODFINDITEMW type-ahead search; returns -1 if not found.
   int FindRow(const LVFINDINFOW& find, int start) const;
   void AddFileRows();

@@ -41,10 +41,12 @@ class SettingsDialog {
   Settings* _settings;
   utl::UniqueFont _font{utl::GetDpiScaledFont()};
   bool _done_setup = false;
+  HIMAGELIST _tristate_images{};
   std::future<NetworkResult<Version>> _latest_version{};
 
   void UpdateCheckboxAvailability();
   void UpdateColorItems();
+  void CycleAlgorithmState(HWND list, int index);
 
 public:
   SettingsDialog(HWND hwnd, Settings& settings)
